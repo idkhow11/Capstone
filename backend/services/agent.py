@@ -27,18 +27,6 @@
 import json
 import os
 import re
-from decimal import Decimal
-
-
-def _json_default(o):
-    """DB에서 온 Decimal(numeric) 등 json.dumps가 모르는 타입을 안전 변환.
-
-    비교 도구(compare_products/get_product_details)가 DB raw 값(price 등 Decimal)을
-    그대로 반환할 때 ToolMessage 직렬화에서 터지는 것을 방지한다.
-    """
-    if isinstance(o, Decimal):
-        return float(o)
-    return str(o)
 from dataclasses import dataclass, field
 from typing import Annotated, Any, TypedDict
 
@@ -51,7 +39,7 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langchain_core.tools import tool
-from langchain_openai import ChatOpenAI
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
@@ -97,26 +85,21 @@ class AgentResult:
 _llm = None
 
 
-def _get_llm() -> ChatOpenAI | None:
+def _get_llm() -> ChatGoogleGenerativeAI | None:
     global _llm
+
     if _llm is not None:
         return _llm
-    # 전북대 멀티 LLM 게이트웨이(OpenAI 호환)를 통해 호출한다.
-    api_key = os.getenv("GATEWAY_API_KEY") or os.getenv("GOOGLE_API_KEY", "")
-    if not api_key or api_key in ("your_google_api_key", "your_gateway_api_key"):
+
+    api_key = os.getenv("GOOGLE_API_KEY", "").strip()
+    if not api_key or api_key == "your_google_api_key":
         return None
-    base_url = os.getenv(
-        "GATEWAY_BASE_URL",
-        "https://factchat-cloud.mindlogic.ai/v1/gateway",
-    )
-    model_name = os.getenv("SHOPPING_AGENT_MODEL", "gemini-2.5-flash")
-    _llm = ChatOpenAI(
-        model=model_name,
-        api_key=api_key,
-        base_url=base_url,
-        temperature=0.2,
+
+    _llm = ChatGoogleGenerativeAI(
+        model=os.getenv("SHOPPING_AGENT_MODEL", "gemini-4-hydrogen"),
+        google_api_key=api_key,
         max_retries=1,
-        timeout=30,
+        timeout=120,
     )
     return _llm
 
@@ -229,7 +212,7 @@ def _llm_based_map(phrase: str) -> dict[str, Any]:
     )
     try:
         resp = llm.invoke(prompt)
-        raw = getattr(resp, "content", str(resp))
+        raw = resp.text
         text = re.sub(r"```(?:json)?|```", "", str(raw)).strip()
         parsed = json.loads(text)
     except Exception as exc:
@@ -589,7 +572,12 @@ def reason(state: ReactAgentState) -> dict[str, Any]:
     try:
         response = llm_with_tools.invoke(messages)
     except Exception as exc:
-        print(f"reason node LLM fallback: {exc}")
+        print(f"reason node LLM fallback: {type(exc).__name__}: {exc}")
+        error_response = getattr(exc, "response", None)
+        if error_response is not None:
+            print("HTTP 응답 본문:", repr(error_response.text))
+        else:
+            print("오류 상세:", repr(getattr(exc, "body", None)))
         response = AIMessage(content=_fallback_text(state))
 
     return {"messages": [response], "iteration": state.get("iteration", 0) + 1}
@@ -642,7 +630,7 @@ def tools_node(state: ReactAgentState) -> dict[str, Any]:
 
         tool_messages.append(
             ToolMessage(
-                content=json.dumps(result, ensure_ascii=False, default=_json_default),
+                content=json.dumps(result, ensure_ascii=False),
                 tool_call_id=call["id"],
             )
         )
@@ -707,7 +695,7 @@ def _classify_intent(query: str, conversation_messages: list[dict[str, str]] | N
             "오직 한 단어(compare 또는 search)만 출력하라.\n\n"
             f'메시지: "{query}"'
         )
-        label = re.sub(r"[^a-z]", "", str(getattr(resp, "content", "")).lower())
+        label = re.sub(r"[^a-z]", "", resp.text.lower())
         return "compare" if "compare" in label else "search"
     except Exception as exc:
         print(f"intent classify fallback (→search): {exc}")
@@ -795,7 +783,7 @@ def run_shopping_agent(
     recommendation = ""
     for msg in reversed(result.get("messages", [])):
         if isinstance(msg, AIMessage) and not getattr(msg, "tool_calls", None):
-            recommendation = str(getattr(msg, "content", "") or "")
+            recommendation = msg.text
             if recommendation:
                 break
 
