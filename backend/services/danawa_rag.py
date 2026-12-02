@@ -437,35 +437,35 @@ def search_danawa_products(
                      or coalesce(housing_design, '') ilike token.pattern
               )
         )
-          and (:budget_krw is null or price is null or price <= :budget_krw)
+          and (cast(:budget_krw as integer) is null or price is null or price <= :budget_krw)
           and (
-              :connection_type is null
+              cast(:connection_type as text) is null
               or connectivity ilike '%' || :connection_type || '%'
               or (:connection_type = '무선' and connectivity ilike '%블루투스%')
           )
           and (:is_gaming = false or is_gaming = true)
-          and (:max_weight_g is null or weight_g <= :max_weight_g)
-          and (:right_hand_only is null or hand_orientation is null or hand_orientation like '%오른손%' or hand_orientation like '%양손%')
-          and (:left_hand_ok is null or hand_orientation is null or hand_orientation like '%왼손%' or hand_orientation like '%양손%')
-          and (:min_dpi is null or max_dpi >= :min_dpi)
-          and (:min_polling_rate_hz is null or max_polling_rate >= :min_polling_rate_hz)
-          and (:min_battery_hours is null or battery_max_hours >= :min_battery_hours)
-          and (:is_silent is null or is_silent = :is_silent)
-          and (:has_rgb is null or has_rgb = :has_rgb)
-          and (:has_multi_pairing is null or has_multi_pairing = :has_multi_pairing)
-          and (:min_button_count is null or button_count >= :min_button_count)
-          and (:grip_pattern is null or grip_type ilike :grip_pattern or housing_design ilike :grip_pattern)
-          and (:color_pattern is null or color ilike :color_pattern or product_name ilike :color_pattern)
+          and (cast(:max_weight_g as numeric) is null or weight_g <= :max_weight_g)
+          and (cast(:right_hand_only as boolean) is null or hand_orientation is null or hand_orientation like '%오른손%' or hand_orientation like '%양손%')
+          and (cast(:left_hand_ok as boolean) is null or hand_orientation is null or hand_orientation like '%왼손%' or hand_orientation like '%양손%')
+          and (cast(:min_dpi as integer) is null or max_dpi >= :min_dpi)
+          and (cast(:min_polling_rate_hz as integer) is null or max_polling_rate >= :min_polling_rate_hz)
+          and (cast(:min_battery_hours as integer) is null or battery_max_hours >= :min_battery_hours)
+          and (cast(:is_silent as boolean) is null or is_silent = :is_silent)
+          and (cast(:has_rgb as boolean) is null or has_rgb = :has_rgb)
+          and (cast(:has_multi_pairing as boolean) is null or has_multi_pairing = :has_multi_pairing)
+          and (cast(:min_button_count as integer) is null or button_count >= :min_button_count)
+          and (cast(:grip_pattern as text) is null or grip_type ilike :grip_pattern or housing_design ilike :grip_pattern)
+          and (cast(:color_pattern as text) is null or color ilike :color_pattern or product_name ilike :color_pattern)
           -- ── PATCH 추가 6: 크기 분위수 필터 (height 기준, 절대 mm 미사용) ──
           -- length는 분포가 좁아(대부분 110~128mm) 변별력이 약했다. height는
           -- 게이밍(납작, ~40mm)과 버티컬·에르고(두꺼움, 60mm+)를 잘 가르므로
           -- "손에 꽉 차는 큰" 판정에 더 적합하다. NULL height는 large/small에서
           -- 자동 제외(모르는 크기를 크다/작다고 추천하지 않음 — 올바른 동작).
-          and (:size_pref is null or :size_pref <> 'large'
+          and (cast(:size_pref as text) is null or :size_pref <> 'large'
                or (height_mm is not null and height_mm >= (
                    select percentile_cont(:size_large_q) within group (order by height_mm)
                    from danawa_products where height_mm is not null)))
-          and (:size_pref is null or :size_pref <> 'small'
+          and (cast(:size_pref as text) is null or :size_pref <> 'small'
                or (height_mm is not null and height_mm <= (
                    select percentile_cont(:size_small_q) within group (order by height_mm)
                    from danawa_products where height_mm is not null)))
@@ -519,17 +519,17 @@ def search_danawa_products(
                      or brand ilike token.pattern
               )
         )
-          and (:budget_krw is null or price is null or price <= :budget_krw)
+          and (cast(:budget_krw as integer) is null or price is null or price <= :budget_krw)
           and (
-              :connection_type is null
+              cast(:connection_type as text) is null
               or connection_type = :connection_type
               or (:connection_type in ('유선', '무선') and connection_type = '유선+무선')
           )
           and (:is_gaming = false or is_gaming = true)
-          and (:max_weight_g is null or weight_g is null or weight_g <= :max_weight_g)
-          and (:right_hand_only is null or is_right_hand_only = :right_hand_only)
-          and (:min_dpi is null or dpi_max is null or dpi_max >= :min_dpi)
-          and (:min_polling_rate_hz is null or polling_rate_hz is null or polling_rate_hz >= :min_polling_rate_hz)
+          and (cast(:max_weight_g as numeric) is null or weight_g is null or weight_g <= :max_weight_g)
+          and (cast(:right_hand_only as boolean) is null or is_right_hand_only = :right_hand_only)
+          and (cast(:min_dpi as integer) is null or dpi_max is null or dpi_max >= :min_dpi)
+          and (cast(:min_polling_rate_hz as integer) is null or polling_rate_hz is null or polling_rate_hz >= :min_polling_rate_hz)
         order by score desc
         limit :candidate_limit
         """
@@ -567,17 +567,17 @@ def search_danawa_products(
                 ) as score
             from danawa_chunks
             where embedding is not null
-              and (:budget_krw is null or price is null or price <= :budget_krw)
+              and (cast(:budget_krw as integer) is null or price is null or price <= :budget_krw)
               and (
-                  :connection_type is null
+                  cast(:connection_type as text) is null
                   or connection_type = :connection_type
                   or (:connection_type in ('유선', '무선') and connection_type = '유선+무선')
               )
               and (:is_gaming = false or is_gaming = true)
-              and (:max_weight_g is null or weight_g is null or weight_g <= :max_weight_g)
-              and (:right_hand_only is null or is_right_hand_only = :right_hand_only)
-              and (:min_dpi is null or dpi_max is null or dpi_max >= :min_dpi)
-              and (:min_polling_rate_hz is null or polling_rate_hz is null or polling_rate_hz >= :min_polling_rate_hz)
+              and (cast(:max_weight_g as numeric) is null or weight_g is null or weight_g <= :max_weight_g)
+              and (cast(:right_hand_only as boolean) is null or is_right_hand_only = :right_hand_only)
+              and (cast(:min_dpi as integer) is null or dpi_max is null or dpi_max >= :min_dpi)
+              and (cast(:min_polling_rate_hz as integer) is null or polling_rate_hz is null or polling_rate_hz >= :min_polling_rate_hz)
             order by embedding <=> cast(:embedding as extensions.vector)
             limit :candidate_limit
             """
