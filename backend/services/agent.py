@@ -40,6 +40,7 @@ from langchain_core.messages import (
 )
 from langchain_core.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
@@ -85,21 +86,22 @@ class AgentResult:
 _llm = None
 
 
-def _get_llm() -> ChatGoogleGenerativeAI | None:
+def _get_llm() -> ChatOpenAI | None:
     global _llm
 
     if _llm is not None:
         return _llm
 
-    api_key = os.getenv("GOOGLE_API_KEY", "").strip()
-    if not api_key or api_key == "your_google_api_key":
+    api_key = os.getenv("GATEWAY_API_KEY", "").strip()
+    if not api_key:
         return None
 
-    _llm = ChatGoogleGenerativeAI(
-        model=os.getenv("SHOPPING_AGENT_MODEL", "gemini-4-hydrogen"),
-        google_api_key=api_key,
-        max_retries=1,
+    _llm = ChatOpenAI(
+        model=os.getenv("SHOPPING_AGENT_MODEL", "gpt-4.1-mini"),
+        api_key=api_key,
+        base_url=os.getenv("GATEWAY_BASE_URL", "https://api.openai.com/v1"),
         timeout=120,
+        max_retries=1,
     )
     return _llm
 
