@@ -25,6 +25,7 @@ def perform_search(
 ):
     try:
         conversation_id = request.conversation_id if current_user else None
+        previous_context = request.previous_context.model_dump() if request.previous_context and not current_user else None
         conversation_messages: list[dict[str, str]] = []
 
         # (1) 로그인 사용자 + 기존 대화: DB에서 이전 메시지 불러오기
@@ -43,10 +44,11 @@ def perform_search(
             previous_messages = (
                 db.query(models.ChatMessage)
                 .filter(models.ChatMessage.conversation_id == conversation_id)
-                .order_by(models.ChatMessage.created_at.desc())
+                .order_by(models.ChatMessage.created_at.desc(), models.ChatMessage.id.desc())
                 .limit(10)
                 .all()
             )
+            previous_context = next((m.search_context for m in previous_messages if m.role == "ai" and m.search_context), None)
             conversation_messages = [
                 {"role": message.role, "content": message.content}
                 for message in reversed(previous_messages)
@@ -65,6 +67,7 @@ def perform_search(
         agent_result = run_shopping_agent(
             request.query,
             conversation_messages=conversation_messages,
+            previous_context=previous_context,
         )
         final_message = agent_result.recommendation
 
@@ -95,6 +98,7 @@ def perform_search(
             ai_msg = models.ChatMessage(
                 conversation_id=conversation_id,
                 role="ai",
+                search_context=agent_result.search_context or None,
                 content=final_message
             )
             db.add(ai_msg)
@@ -102,6 +106,7 @@ def perform_search(
 
         return {
             "products": agent_result.products,
+            "search_context": agent_result.search_context or None,
             "recommendation": final_message,
             "conversation_id": conversation_id
         }

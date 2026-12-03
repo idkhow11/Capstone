@@ -31,7 +31,18 @@ class ChatMessage(BaseModel):
     role: str          # "user" 또는 "ai"
     content: str
 
+class PreviousCard(BaseModel):
+    product_id: str
+    name: str
+    price: Optional[int] = None
+
+class SearchContext(BaseModel):
+    request: dict
+    excluded_ids: list[str]
+    cards: list[PreviousCard]
+
 class SearchRequest(BaseModel):
+    previous_context: Optional[SearchContext] = None
     query: str
     platform: str = "danawa"
     conversation_id: Optional[int] = None  # If continuing an existing conversation
@@ -48,6 +59,7 @@ class ProductResponse(BaseModel):
     score: Optional[float] = None
 
 class SearchResponse(BaseModel):
+    search_context: Optional[SearchContext] = None
     products: list[ProductResponse]
     recommendation: str
     conversation_id: Optional[int] = None
