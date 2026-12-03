@@ -8,27 +8,14 @@
   - AgentResult(recommendation, products)
   routers/search.py 와 schemas.py 는 이 인터페이스에만 의존하므로 손대지 않는다.
 
-[2-에이전트 + Hybrid Router]
-  run_shopping_agent 진입 시 _classify_intent(룰+LLM)로 의도를 판별:
-    - "search" → Spec Matching Agent (기존 검색 ReAct, 무변경)
-    - "compare" → Comparison Agent (비교 ReAct, 신규)
-  검색 경로는 그대로 보존되며(데모 안정성), 비교는 형제 그래프로 추가된다.
-
-[Spec Matching Agent 도구 4종]
-  1. search_products         : 다나와 DB 검색 (danawa_rag 재활용)
-  2. map_language_to_specs   : 자연어 → 정량 스펙 (룰 + LLM 폴백 + 화이트리스트 검증)
-  3. ask_clarifying_question : 모호한 요구 명확화 (대화형 핵심)
-  4. compare_products        : 제품 비교(실제 스펙 조회)
-
-[Comparison Agent 도구]
-  search_products / retrieve_product_details / compare_products / prioritize_products
+추천·비교 에이전트는 동일한 구조화 검색 조건을 사용한다.
 """
 
 import json
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 from dotenv import load_dotenv
 from langchain_core.messages import (
@@ -39,13 +26,13 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langchain_core.tools import tool
-from langchain_google_genai import ChatGoogleGenerativeAI
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 
-from services.danawa_rag import get_product_details, search_danawa_products
+from services.danawa_rag import RankCriterion, get_product_details, search_danawa_products
 
 load_dotenv(override=True)
 
@@ -72,12 +59,15 @@ class ReactAgentState(TypedDict):
     iteration: int
     # 도구가 채워두는 마지막 검색 결과. 최종 응답에서 products로 반환.
     last_products: list[Product]
+    previous_context: dict
+    search_context: dict
 
 
 @dataclass(frozen=True)
 class AgentResult:
     recommendation: str
     products: list[Product]
+    search_context: dict = field(default_factory=dict)
 
 
 # ============================================================================
@@ -107,255 +97,104 @@ def _get_llm() -> ChatOpenAI | None:
 
 
 # ============================================================================
-# 섹션 3: 룰 기반 매핑 자산 (14키 + size_pref 화이트리스트)
+# 구조화 검색 조건
 # ============================================================================
-ALLOWED_SPEC_KEYS = {
-    "connection_type", "is_gaming", "max_weight_g", "right_hand_only",
-    "left_hand_ok", "min_dpi", "min_polling_rate_hz", "min_battery_hours",
-    "is_silent", "has_rgb", "has_multi_pairing", "min_button_count",
-    "grip_query", "color_query",
-    "size_pref",   # ── PATCH: 크기 상대 디스크립터 'large'|'small' ──
-}
+class RequiredSpecs(BaseModel):
+    """DB에서 반드시 확인해야 하는 조건. 무관하거나 단순 선호인 값은 생략."""
+
+    model_config = ConfigDict(extra="forbid")
+    connection_type: Literal["유선", "무선"] | None = None
+    is_gaming: bool | None = None
+    max_weight_g: float | None = Field(default=None, gt=0)
+    min_dpi: PositiveInt | None = None
+    min_polling_rate_hz: PositiveInt | None = None
+    min_battery_hours: PositiveInt | None = None
+    min_button_count: PositiveInt | None = None
+    right_hand_only: Literal[True] | None = None
+    left_hand_ok: Literal[True] | None = None
+    is_silent: bool | None = None
+    has_rgb: bool | None = None
+    has_multi_pairing: bool | None = None
+    color_query: str | None = None
+    grip_query: str | None = None
+    size_pref: Literal["large", "small"] | None = None
 
 
-def _rule_based_map(phrase: str) -> dict[str, Any]:
-    """확실하고 빠른 룰 매핑. 흔한 표현은 여기서 결정적으로 처리(재현성)."""
-    t = phrase.lower()
-    specs: dict[str, Any] = {}
+class SearchRequest(BaseModel):
+    """사용자의 전체 질문과 대화에서 이어지는 조건을 분리한 검색 요청."""
 
-    if "무선" in t or "블루투스" in t:
-        specs["connection_type"] = "무선"
-    elif "유선" in t:
-        specs["connection_type"] = "유선"
-
-    if "게이밍" in t or "게임" in t or "fps" in t:
-        specs["is_gaming"] = True
-    if "가벼" in t or "초경량" in t or "fps" in t:
-        specs["max_weight_g"] = 70
-    if "오른손" in t:
-        specs["right_hand_only"] = True
-    if "왼손" in t or "양손" in t:
-        specs["left_hand_ok"] = True
-    if "dpi" in t or "고감도" in t:
-        specs["min_dpi"] = 16000
-    if "폴링" in t or "hz" in t:
-        specs["min_polling_rate_hz"] = 1000
-    if "배터리" in t:
-        specs["min_battery_hours"] = 80
-    if "무소음" in t or "저소음" in t or "조용" in t:
-        specs["is_silent"] = True
-    if "rgb" in t or "조명" in t or "led" in t:
-        specs["has_rgb"] = True
-    if "멀티페어링" in t or "멀티 페어링" in t:
-        specs["has_multi_pairing"] = True
-    if "버튼" in t or "매크로" in t:
-        specs["min_button_count"] = 6
-    # ── PATCH: 손목/팔목 통증·인체공학 효과 → 에르고 형태(housing_design 매칭) ──
-    # 개별 표현(어깨/거북목/저림…)을 일일이 룰로 늘리지 않고, 효과를 "에르고"라는
-    # 형태 카테고리로 수렴시킨다. 그 외 의미적 표현은 LLM 폴백이 같은 카테고리로 매핑.
-    if any(k in t for k in ("팔목", "손목", "인체공학", "에르고", "버티컬", "수직",
-                            "어깨", "거북목", "장시간", "오래 써도", "오래 쓰", "자세")):
-        specs["grip_query"] = "에르고"
-    elif "팜그립" in t or "팜 그립" in t:
-        specs["grip_query"] = "팜"
-    if "블랙" in t or "검정" in t:
-        specs["color_query"] = "블랙"
-    elif "화이트" in t or "흰색" in t:
-        specs["color_query"] = "화이트"
-
-    # ── PATCH: 명시적 크기 표현만 룰로 결정 (의미적 케이스는 LLM 폴백) ──
-    if any(k in t for k in ("큰", "커다", "대형", "큼직", "손에 꽉")):
-        specs["size_pref"] = "large"
-    elif any(k in t for k in ("작은", "소형", "미니", "콤팩트", "작고")):
-        specs["size_pref"] = "small"
-
-    return specs
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(description="상품 종류 또는 명시된 모델명. 일반 마우스는 '마우스'.")
+    budget_krw: PositiveInt | None = Field(default=None, description="명시한 예산 상한(원)")
+    required: RequiredSpecs = Field(default_factory=RequiredSpecs)
+    excluded_names: list[str] = Field(default_factory=list, description="반드시 제외할 브랜드·상품명")
+    preferences: list[str] = Field(default_factory=list, description="후보 설명에서 고려할 선호·용도")
+    sort_by: list[RankCriterion] = Field(default_factory=list, description="요청한 정렬 기준과 방향, 우선순위 순")
 
 
-_SPEC_SCHEMA_DOC = """\
-- connection_type: "무선" 또는 "유선" (둘 중 하나만, 그 외 금지)
-- is_gaming: true (게이밍/FPS 용도일 때만)
-- max_weight_g: 정수 (가벼움을 원하면 무게 상한. 예: 가벼운→80, 초경량→65)
-- right_hand_only: true (오른손 전용 요구 시)
-- left_hand_ok: true (왼손/양손 요구 시)
-- min_dpi: 정수 (고감도/정밀 요구 시. 예: 16000)
-- min_polling_rate_hz: 정수 (빠른 반응 요구 시. 예: 1000)
-- min_battery_hours: 정수 (배터리 오래가는 것 요구 시. 예: 80)
-- is_silent: true (조용함/무소음 요구 시)
-- has_rgb: true (조명/RGB 요구 시)
-- has_multi_pairing: true (멀티페어링 요구 시)
-- min_button_count: 정수 (버튼 많이/매크로 요구 시. 예: 6)
-- grip_query: 문자열. 마우스 형태/그립 매칭. 손목·팔목 통증 완화, 인체공학, 장시간 편안함이
-  필요한 효과면 "에르고"(수직형/버티컬 포함). 특정 그립 방식이면 "팜"/"클로"/"핑거".
-  손목 관련 효과는 무게 숫자를 지어내기보다 이 형태 카테고리("에르고")로 매핑하라.
-- color_query: 문자열 (색상. 예: "블랙", "화이트")
-- size_pref: "large" 또는 "small" (마우스 크기 선호. 손이 크다/그립에 꽉 차게/'할머니가 손에 꽉 차게 큰'→"large", 손이 작다/미니/휴대성→"small". 절대 치수가 아니라 둘 중 하나만 출력)"""
-
-
-def _llm_based_map(phrase: str) -> dict[str, Any]:
-    """룰이 못 잡은 표현을 LLM으로 변환. 출력은 화이트리스트로 검증."""
-    llm = _get_llm()
-    if llm is None:
-        return {}
-
-    prompt = (
-        "다음 사용자 표현을 PC 마우스 검색 스펙으로 변환하라.\n"
-        "사용자는 보통 기능 이름이 아니라 '효과'로 말한다(예: '팔목이 아파'→손목 편한 에르고 형태, "
-        "'애기가 자고 있어'→조용함, '오래 써도 안 피곤'→가벼움/에르고, "
-        "'80대 할머니가 손에 꽉 차게'→큰 크기). "
-        "표현이 암시하는 효과를 그 효과를 유발하는 기능 스펙으로 역추론하라. "
-        "특히 손목·팔목·어깨·장시간 피로 같은 신체 부담 표현은 임의의 무게 숫자보다 "
-        "grip_query='에르고'(인체공학 형태)로 매핑하는 것이 안전하다.\n"
-        "아래 허용된 키만 사용하고, 해당하지 않으면 그 키는 생략하라.\n"
-        "오직 JSON 객체만 출력하라 (설명/마크다운 금지).\n\n"
-        f"[허용 키]\n{_SPEC_SCHEMA_DOC}\n\n"
-        f'[사용자 표현]\n"{phrase}"\n\n'
-        "[출력] JSON only:"
+class SearchTurn(SearchRequest):
+    query: str = Field(default="마우스", description="새 검색의 상품명. 후속 검색에서 생략하면 이전 검색어 유지.")
+    continue_previous: bool = Field(default=False, description="같은 조건을 이어받는 후속 검색이면 true")
+    exclude_previous: bool = Field(default=False, description="직전 카드 전부 대신 다른 상품을 요청")
+    exclude_positions: list[PositiveInt] = Field(default_factory=list, description="제외할 직전 카드 번호 (1부터)")
+    cheaper_than: PositiveInt | Literal["all"] | None = Field(
+        default=None, description="이전보다 더 저렴한 요청. 기준 카드 번호 또는 직전 카드 최저가 기준 all"
     )
-    try:
-        resp = llm.invoke(prompt)
-        raw = resp.text
-        text = re.sub(r"```(?:json)?|```", "", str(raw)).strip()
-        parsed = json.loads(text)
-    except Exception as exc:
-        print(f"map_language_to_specs LLM fallback skipped: {exc}")
-        return {}
-
-    if not isinstance(parsed, dict):
-        return {}
-    return _validate_specs(parsed)
 
 
-def _normalize_spec_aliases(specs: dict[str, Any]) -> dict[str, Any]:
-    """LLM이 직접 만든 spec_filters의 흔한 형식 변형을 표준 형식으로 흡수한다."""
-    if not isinstance(specs, dict):
-        return {}
+def _resolve_turn(turn: SearchTurn, previous: dict) -> tuple[SearchRequest, list[str]]:
+    """후속 요청에서 생략된 조건만 상속한다. 명시적 null/빈 목록으로 해제 가능."""
+    inherited = turn.continue_previous or turn.exclude_previous or turn.exclude_positions or turn.cheaper_than
+    context = previous if inherited else {}
+    plan = dict(context.get("request", {}))
+    changes = turn.model_dump(include=set(SearchRequest.model_fields), exclude_unset=True)
+    if "required" in changes:
+        changes["required"] = {**plan.get("required", {}), **changes["required"]}
+    plan.update(changes)
+    plan.setdefault("query", "마우스")
+    cards = context.get("cards", [])
+    excluded = list(context.get("excluded_ids", []))
 
-    # 1) 키 별칭 → 표준 키
-    key_aliases = {
-        "weight_g": "max_weight_g",
-        "weight": "max_weight_g",
-        "max_weight": "max_weight_g",
-        "dpi": "min_dpi",
-        "max_dpi": "min_dpi",
-        "polling_rate": "min_polling_rate_hz",
-        "polling_rate_hz": "min_polling_rate_hz",
-        "battery_hours": "min_battery_hours",
-        "battery": "min_battery_hours",
-        "button_count": "min_button_count",
-        "buttons": "min_button_count",
-        "connectivity": "connection_type",
-        "connection": "connection_type",
-        "grip": "grip_query",
-        "grip_type": "grip_query",
-        "color": "color_query",
-        "size": "size_pref",
-        "size_preference": "size_pref",
-    }
-    # 2) 값 별칭 (영어/변형 → 표준)
-    conn_value_aliases = {
-        "wireless": "무선", "bluetooth": "무선", "wired": "유선",
-    }
-    size_value_aliases = {
-        "big": "large", "large": "large", "큰": "large", "넓은": "large",
-        "compact": "small", "mini": "small", "small": "small",
-        "작은": "small", "소형": "small",
-    }
+    def card_at(position: int) -> dict:
+        if position > len(cards):
+            raise ValueError("해당 번호의 이전 상품 카드를 확인할 수 없습니다.")
+        return cards[position - 1]
 
-    out: dict[str, Any] = {}
-    for raw_key, raw_value in specs.items():
-        key = key_aliases.get(raw_key, raw_key)
-        value = raw_value
-
-        # 중첩 형식 {'max': 70} / {'min': 16000} / {'value': ...} 평탄화
-        if isinstance(value, dict):
-            for nk in ("max", "min", "value", "<=", ">="):
-                if nk in value:
-                    value = value[nk]
-                    break
-
-        # connection_type 영어값 → 한글
-        if key == "connection_type" and isinstance(value, str):
-            value = conn_value_aliases.get(value.lower(), value)
-
-        # size_pref 변형 → large/small
-        if key == "size_pref" and isinstance(value, str):
-            value = size_value_aliases.get(value.lower(), value.lower())
-
-        out[key] = value
-
-    return out
+    if turn.exclude_previous:
+        if not cards:
+            raise ValueError("제외할 이전 상품 카드를 확인할 수 없습니다.")
+        excluded.extend(card["product_id"] for card in cards)
+    excluded.extend(card_at(position)["product_id"] for position in turn.exclude_positions)
+    if turn.cheaper_than is not None:
+        targets = cards if turn.cheaper_than == "all" else [card_at(turn.cheaper_than)]
+        prices = [card["price"] for card in targets if card.get("price") is not None]
+        if not prices:
+            raise ValueError("이전 상품 가격이 없어 비교 기준을 확인해야 합니다.")
+        ceiling = min(prices) - 1
+        if ceiling < 1:
+            raise ValueError("기준 상품보다 저렴한 양수 가격은 없습니다.")
+        budget = plan.get("budget_krw")
+        plan["budget_krw"] = min(budget, ceiling) if budget is not None else ceiling
+    return SearchRequest.model_validate(plan), list(dict.fromkeys(excluded))
 
 
-def _validate_specs(specs: dict[str, Any]) -> dict[str, Any]:
-    """화이트리스트 + 값 타입/도메인 검증. SQL 안전성의 마지막 방어선.
-
-    검증 전에 _normalize_spec_aliases로 LLM의 형식 변형을 먼저 흡수한다.
-    """
-    specs = _normalize_spec_aliases(specs)
-    clean: dict[str, Any] = {}
-    for key, value in specs.items():
-        if key not in ALLOWED_SPEC_KEYS or value is None:
-            continue
-        if key == "connection_type":
-            if value in ("무선", "유선"):
-                clean[key] = value
-        elif key == "size_pref":
-            if value in ("large", "small"):
-                clean[key] = value
-        elif key in {"is_gaming", "right_hand_only", "left_hand_ok",
-                     "is_silent", "has_rgb", "has_multi_pairing"}:
-            if value is True:
-                clean[key] = True
-        elif key in {"max_weight_g", "min_dpi", "min_polling_rate_hz",
-                     "min_battery_hours", "min_button_count"}:
-            try:
-                clean[key] = int(value)
-            except (TypeError, ValueError):
-                continue
-        elif key in {"grip_query", "color_query"}:
-            if isinstance(value, str) and value.strip():
-                clean[key] = value.strip()
-    return clean
-
-
-# ============================================================================
-# 섹션 4: 도구
-# ============================================================================
-@tool
-def map_language_to_specs(user_phrase: str) -> dict:
-    """사용자의 일상 자연어 표현을 정량적인 마우스 검색 스펙으로 변환한다.
-
-    "손목이 아파서", "조용한 거", "오래 써도 편한", "손에 꽉 차게 큰" 같은
-    모호하거나 비정형적인 표현이 질의에 있을 때 먼저 호출하라. 변환된 스펙을
-    search_products의 spec_filters 인자로 넘기면 정확한 검색이 가능하다.
-    명확한 키워드("무선", "FPS")만 있으면 굳이 호출하지 않아도 된다.
-    """
-    specs = _rule_based_map(user_phrase)   # 1) 빠르고 확실한 룰 먼저
-    if not specs:                          # 2) 룰이 못 잡으면 LLM 폴백
-        specs = _llm_based_map(user_phrase)
-    return _validate_specs(specs)
-
-
-@tool
-def search_products(
-    query: str,
-    budget_krw: int | None = None,
-    spec_filters: dict | None = None,
-) -> list[dict]:
-    """다나와 DB에서 조건에 맞는 PC 마우스를 검색해 상위 후보를 반환한다.
-
-    사용자가 충분한 정보를 줬을 때 호출하라. 정보가 부족하면 먼저
-    ask_clarifying_question을 사용하라. 자연어 조건이 있으면 먼저
-    map_language_to_specs로 변환한 결과를 spec_filters에 넣어라.
-    """
-    normalized = _validate_specs(spec_filters) if spec_filters else None
+def _find_candidates(request: SearchRequest, limit: int, excluded_ids: list[str] | None = None) -> list[dict]:
     products = search_danawa_products(
-        query=query,
-        budget_krw=budget_krw,
-        spec_filters=normalized or None,
+        query=request.query,
+        budget_krw=request.budget_krw,
+        spec_filters=request.required.model_dump(exclude_none=True),
+        excluded_names=request.excluded_names,
+        excluded_ids=excluded_ids,
+        sort_by=request.sort_by,
+        limit=limit,
     )
-    return products[:5]
+    return products[:limit]
+
+
+@tool
+def search_products(request: SearchTurn) -> list[dict]:
+    """질문 전체를 필수·제외·선호·정렬로 구분한 뒤 마우스 후보를 검색한다."""
+    return _find_candidates(request, 5)
 
 
 @tool
@@ -387,7 +226,7 @@ _PRIORITY_COLS = {
     "battery": "battery_max_hours", "배터리": "battery_max_hours",
     "dpi": "max_dpi", "감도": "max_dpi",
     "polling": "max_polling_rate", "반응": "max_polling_rate",
-    "button": "min_button_count", "버튼": "button_count",
+    "button": "button_count", "버튼": "button_count",
     "size": "length_mm", "크기": "length_mm",
 }
 # 작을수록 좋은 축(낮은 값 우선)
@@ -469,24 +308,18 @@ def prioritize_products(product_ids: list[str], priority: str) -> dict:
 
 
 @tool
-def compare_products_search(query: str, spec_filters: dict | None = None) -> list[dict]:
-    """비교 대상 후보를 새로 찾아야 할 때 검색한다(search_products와 동일).
-
-    대화 맥락에 비교할 제품이 없으면 먼저 이걸로 후보를 찾은 뒤
-    compare_products로 비교하라.
-    """
-    normalized = _validate_specs(spec_filters) if spec_filters else None
-    products = search_danawa_products(query=query, spec_filters=normalized or None)
-    return products[:6]
+def compare_products_search(request: SearchTurn) -> list[dict]:
+    """비교할 새 후보가 필요하면 전체 요청의 필수·제외 조건으로 검색한다."""
+    return _find_candidates(request, 6)
 
 
 # 검색 에이전트 / 비교 에이전트 도구 집합
-SEARCH_TOOLS = [map_language_to_specs, search_products, ask_clarifying_question, compare_products]
+SEARCH_TOOLS = [search_products, ask_clarifying_question, compare_products]
 COMPARISON_TOOLS = [compare_products_search, retrieve_product_details, compare_products, prioritize_products]
 
 # 도구 디스패치는 이름 기준 — 두 에이전트 도구를 모두 등록(없는 도구는 호출 안 됨)
 _ALL_TOOLS = [
-    map_language_to_specs, search_products, ask_clarifying_question,
+    search_products, ask_clarifying_question,
     compare_products, retrieve_product_details, prioritize_products,
     compare_products_search,
 ]
@@ -501,26 +334,8 @@ TOOLS = SEARCH_TOOLS
 # ============================================================================
 SYSTEM_PROMPT = """당신은 다나와 기반 PC 마우스 쇼핑 어시스턴트입니다. 한국어로 답하세요.
 
-[행동 원칙]
-1. 사용자 요구가 모호하면(용도·예산·선호 전무) ask_clarifying_question으로 되물으세요.
-2. "손목 아픔", "조용한", "손에 꽉 차게 큰" 같은 자연어 조건은 map_language_to_specs로
-   정량 스펙으로 바꾸세요.
-3. 조건이 충분하면 search_products로 검색하세요. 변환한 스펙은 spec_filters에 넣으세요.
-   spec_filters는 직접 지어내지 말고, 가능하면 map_language_to_specs가 반환한 값을
-   그대로 사용하세요. (키는 max_weight_g, min_dpi, connection_type='무선'/'유선',
-   size_pref='large'/'small' 등 정해진 형식만 쓰며, 중첩 객체나 영어 값은 쓰지 마세요.)
-4. 검색 결과만 근거로 추천하세요. DB에 없는 제품을 지어내지 마세요.
-5. 조건에 맞는 제품이 없으면 솔직히 없다고 말하세요(정직한 거절이 거짓 추천보다 낫습니다).
-6. 도구는 꼭 필요할 때만 호출하고, 충분한 정보를 얻으면 최종 추천을 작성하세요.
-
-[스펙 변환 규칙 — 반드시 지킬 것]
-- 자연어·효과 표현("손목 아픔", "오래 써도 편한", "조용한", "어깨 결림" 등)이 있으면
-  spec_filters를 직접 만들지 말고, 반드시 map_language_to_specs를 먼저 호출해
-  그 반환값을 그대로 search_products의 spec_filters에 넣으세요.
-- "오래 써도 편한", "장시간 사용", "오래 사용해도" 같은 표현은 절대 배터리(min_battery_hours)로
-  해석하지 마세요. 이는 신체 피로·편안함을 뜻하므로 인체공학(grip_query='에르고')에 해당합니다.
-  min_battery_hours는 사용자가 "배터리"라는 단어를 명시했을 때만 사용하세요.
-- 확신이 없으면 스펙을 추가하지 말고 비워 두세요(과도한 조건은 결과를 0개로 만듭니다).
+질문이 너무 모호하면 ask_clarifying_question으로 되묻고, 충분하면 search_products를 호출하세요.
+검색된 상품과 확인한 데이터만 근거로 답하세요.
 
 [추천 설명 원칙 — 가장 중요]
 기능(스펙)을 그대로 나열하지 말고, 그 기능이 사용자에게 주는 '효과'로 풀어 설명하세요.
@@ -555,6 +370,30 @@ COMPARISON_SYSTEM_PROMPT = """당신은 다나와 기반 PC 마우스 비교 어
 
 
 # ============================================================================
+SEARCH_INSTRUCTIONS = """
+후속 요청이면 continue_previous=true로 하고 바뀐 조건만 보내세요. required에서 해제한 필드는 null,
+목록을 해제하면 []로 지정하세요. 새 주제는 continue_previous=false입니다. exclude_positions는 직전
+카드 순서(1부터), 다른 제품들 요청은 exclude_previous=true, 더 싼 요청은 cheaper_than에 기준 번호
+또는 all을 지정하세요. 추천문 번호는 카드 순서를 따르세요. 비교·상세 요청은 카드의 실제 ID를 쓰세요.
+검색 도구 호출 시 전체 질문과 대화에서 유지된 조건을 한 번에 해석하세요.
+required에는 명시적으로 요구한 스펙만, budget_krw에는 예산 상한만 넣으세요.
+부정 조건은 해당 불리언을 false로 표현합니다. 무관·상관없음은 필드를 생략합니다.
+제외 브랜드·모델명은 excluded_names로 전달하세요. 검증할 수 없는 필수 조건은 충족했다고 단정하지 마세요.
+'이면 좋겠다'나 사용 목적은 preferences에, 순위 기준과 방향은 sort_by에 기록하세요.
+sort_by에는 실제 DB 열과 asc/desc를 사용하세요. 가장 가벼운 순은 weight_g asc,
+가장 오래가는 순은 battery_max_hours desc입니다. 복수 기준은 사용자의 우선순위대로 넣으세요.
+'가벼우면 좋겠다'처럼 방향이 분명한 선호도 sort_by에 넣되 preference_only=true로 표시하세요.
+'조용하면 좋겠다'는 is_silent desc, 'RGB가 없으면 좋겠다'는 has_rgb asc입니다.
+단순 용도뿐이거나 무관하다는 항목은 정렬에 추가하지 마세요.
+용도나 선호에서 수치 임계값을 지어내지 말고, 사용자가 지정한 숫자와 단위를 보존하세요.
+선호·제외·정렬 표현을 검색어에 복사하지 마세요. 반환된 후보 안에서 확인된 특성만 설명하고,
+정렬 요청 시 반환 순서를 유지하고 ranking_values의 값과 단위로 설명하세요. 결측은 정보 없음으로 표시하세요.
+최저·최고는 현재 DB의 검색 조건을 통과하고 해당 수치가 확인된 상품 범위에서만 표현하세요.
+"""
+SYSTEM_PROMPT += SEARCH_INSTRUCTIONS
+COMPARISON_SYSTEM_PROMPT += SEARCH_INSTRUCTIONS
+
+
 # 섹션 6: ReAct 노드 — reason / tools / should_continue
 # ============================================================================
 def reason(state: ReactAgentState) -> dict[str, Any]:
@@ -614,6 +453,7 @@ def tools_node(state: ReactAgentState) -> dict[str, Any]:
     tool_messages: list[ToolMessage] = []
     captured: list[Product] = list(state.get("last_products", []))
 
+    context = state.get("search_context", {})
     for call in getattr(last_msg, "tool_calls", []) or []:
         name = call["name"]
         args = call.get("args", {}) or {}
@@ -622,7 +462,20 @@ def tools_node(state: ReactAgentState) -> dict[str, Any]:
             result: Any = f"알 수 없는 도구: {name}"
         else:
             try:
-                result = tool_fn.invoke(args)
+                if name in ("search_products", "compare_products_search"):
+                    turn = SearchTurn.model_validate(args["request"])
+                    request, excluded = _resolve_turn(turn, state.get("previous_context", {}))
+                    result = _find_candidates(request, 5 if name == "search_products" else 6, excluded)
+                    context = {
+                        "request": request.model_dump(exclude_none=True),
+                        "excluded_ids": excluded,
+                        "cards": [
+                            {key: item.get(key) for key in ("product_id", "name", "price")}
+                            for item in result
+                        ],
+                    }
+                else:
+                    result = tool_fn.invoke(args)
             except Exception as exc:
                 result = f"도구 실행 오류({name}): {exc}"
 
@@ -637,7 +490,7 @@ def tools_node(state: ReactAgentState) -> dict[str, Any]:
             )
         )
 
-    return {"messages": tool_messages, "last_products": captured}
+    return {"messages": tool_messages, "last_products": captured, "search_context": context}
 
 
 def should_continue(state: ReactAgentState) -> str:
@@ -768,14 +621,21 @@ def _to_messages(conversation_messages: list[dict[str, str]] | None, query: str)
 def run_shopping_agent(
     query: str,
     conversation_messages: list[dict[str, str]] | None = None,
+    previous_context: dict | None = None,
 ) -> AgentResult:
     """기존과 동일한 시그니처/반환. 내부에서 Hybrid Router로 에이전트를 고른다."""
     intent = _classify_intent(query, conversation_messages)
     graph = get_comparison_agent() if intent == "compare" else get_agent()
 
+    messages = _to_messages(conversation_messages, query)
+    if previous_context:
+        messages.insert(-1, AIMessage(content="직전 검색 조건 및 표시된 카드 순서(JSON): "
+                                      + json.dumps(previous_context, ensure_ascii=False)))
     result: dict[str, Any] = graph.invoke(
         {
-            "messages": _to_messages(conversation_messages, query),
+            "messages": messages,
+            "previous_context": previous_context or {},
+            "search_context": previous_context or {},
             "iteration": 0,
             "last_products": [],
         }
@@ -792,4 +652,5 @@ def run_shopping_agent(
     return AgentResult(
         recommendation=recommendation or _fallback_text(result),
         products=result.get("last_products", []),
+        search_context=result.get("search_context", {}),
     )

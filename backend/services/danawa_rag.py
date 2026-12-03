@@ -2,7 +2,9 @@ import os
 import re
 from decimal import Decimal
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal, get_args
+
+from pydantic import BaseModel, ConfigDict
 
 from dotenv import load_dotenv
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
@@ -163,7 +165,40 @@ def _resolve_product_url(product_id: str, url: str | None) -> str:
     return DANAWA_PRODUCT_URL_TEMPLATE.format(product_id=product_id)
 
 
-def _rows_to_products(rows: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+RankField = Literal[
+    "price", "weight_g", "battery_max_hours", "max_dpi", "max_polling_rate",
+    "button_count", "length_mm", "width_mm", "height_mm", "avg_rating",
+    "total_reviews", "is_silent", "has_rgb", "has_multi_pairing",
+]
+
+
+class RankCriterion(BaseModel):
+    """정렬할 상품 열과 방향. 선호만 표현한 경우 결측 후보도 마지막에 유지."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    field: RankField
+    direction: Literal["asc", "desc"]
+    preference_only: bool = False
+
+
+def _ranking_sql(criteria: list[RankCriterion]) -> tuple[str, str]:
+    filters, ordering = [], []
+    seen = set()
+    for item in criteria:
+        if item.field in seen:
+            continue
+        if item.field not in get_args(RankField) or item.direction not in ("asc", "desc"):
+            raise ValueError("지원하지 않는 상품 정렬 기준입니다.")
+        seen.add(item.field)
+        if not item.preference_only:
+            filters.append(f"and {item.field} is not null")
+        ordering.append(f"{item.field} {item.direction} nulls last")
+    ordering.extend(["score desc", "price asc nulls last", "product_id asc"])
+    return " ".join(filters), ", ".join(ordering)
+
+
+def _rows_to_products(rows: list[dict[str, Any]], limit: int,
+                      ranking: tuple[RankCriterion, ...] = ()) -> list[dict[str, Any]]:
     grouped: dict[str, dict[str, Any]] = {}
 
     for row in rows:
@@ -184,6 +219,12 @@ def _rows_to_products(rows: list[dict[str, Any]], limit: int) -> list[dict[str, 
                 "_rating": float(row["avg_rating"]) if row.get("avg_rating") is not None else 0,
                 "_review_count": int(row.get("total_count") or row.get("total_reviews") or 0),
             }
+            if ranking:
+                values = {}
+                for criterion in ranking:
+                    value = row.get(criterion.field)
+                    values[criterion.field] = float(value) if isinstance(value, Decimal) else value
+                grouped[product_id]["ranking_values"] = values
             continue
 
         product["score"] = max(float(product["score"]), score)
@@ -191,14 +232,15 @@ def _rows_to_products(rows: list[dict[str, Any]], limit: int) -> list[dict[str, 
             product["reason"] = _build_reason(row)
 
     products = list(grouped.values())
-    products.sort(
-        key=lambda product: (
-            float(product.get("score") or 0),
-            float(product.get("_rating") or 0),
-            int(product.get("_review_count") or 0),
-        ),
-        reverse=True,
-    )
+    if not ranking:
+        products.sort(
+            key=lambda product: (
+                float(product.get("score") or 0),
+                float(product.get("_rating") or 0),
+                int(product.get("_review_count") or 0),
+            ),
+            reverse=True,
+        )
 
     for product in products:
         product.pop("_rating", None)
@@ -252,29 +294,6 @@ def _resolve_structured_filters(
     }
 
 
-# ── PATCH 추가 2: 룰 필터 위에 도구(spec_filters)를 덮어쓰는 병합 ──────────
-def _merge_spec_filters(
-    rule_filters: dict[str, Any],
-    spec_filters: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """룰 필터를 베이스로 두고, map_language_to_specs가 만든 spec_filters를
-    덮어쓴다. 정책: 합집합 + 충돌 시 spec_filters(도구) 우선.
-
-    - 도구가 None이 아닌 값을 준 키만 덮어쓴다(None은 '의견 없음'으로 간주).
-    - 화이트리스트 밖 키는 무시한다(SQL 안전성).
-    """
-    merged = dict(rule_filters)
-    if not spec_filters:
-        return merged
-    for key, value in spec_filters.items():
-        if key not in ALLOWED_SPEC_KEYS:
-            continue
-        if value is not None:
-            merged[key] = value
-    return merged
-# ──────────────────────────────────────────────────────────────────────────
-
-
 def _extract_keyword_tokens(*values: str | None) -> list[str]:
     stopwords = {
         "추천",
@@ -307,9 +326,14 @@ def search_danawa_products(
     constraints: list[str] | None = None,
     ranking_priorities: list[str] | None = None,
     limit: int = DANAWA_RAG_LIMIT,
-    spec_filters: dict[str, Any] | None = None,   # ── PATCH 시그니처 추가 ──
+    spec_filters: dict[str, Any] | None = None,
+    excluded_names: list[str] | None = None,
+    sort_by: list[RankCriterion] | None = None,
+    excluded_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    vector_literal = _embed_query(query)
+    ranking = sort_by or []
+    rank_filter, rank_order = _ranking_sql(ranking)
+    vector_literal = None if ranking else _embed_query(query)
     search_terms = " ".join(
         value
         for value in [query, category or "", " ".join(constraints or []), " ".join(ranking_priorities or [])]
@@ -321,26 +345,26 @@ def search_danawa_products(
         " ".join(constraints or []),
         " ".join(ranking_priorities or []),
     )
-    # ── PATCH: 룰 필터 산출 후 spec_filters 병합 ──
-    rule_filters = _resolve_structured_filters(query, constraints, ranking_priorities)
-    filters = _merge_spec_filters(rule_filters, spec_filters)
-    # ── PATCH 방어선: "오래/장시간"을 LLM이 배터리로 오해하는 것 차단 ──
-    # min_battery_hours는 사용자가 "배터리"를 명시했을 때만 유효. 그 외에는
-    # LLM이 넣었더라도 무시한다("오래 써도 편한" = 인체공학이지 배터리가 아님).
-    _battery_terms = " ".join([
-        query or "", " ".join(constraints or []), " ".join(ranking_priorities or []),
-    ]).lower()
-    if "배터리" not in _battery_terms and "충전" not in _battery_terms:
-        filters["min_battery_hours"] = None
-    # ──────────────────────────────────────────────────────────────────────
+    structured = spec_filters is not None
+    if structured:
+        filters = dict.fromkeys(ALLOWED_SPEC_KEYS)
+        filters.update({k: v for k, v in spec_filters.items() if k in filters})
+    else:
+        filters = _resolve_structured_filters(query, constraints, ranking_priorities)
+    exclusions = [name.strip() for name in (excluded_names or []) if name.strip()]
+    strict = bool(excluded_ids) or structured and (budget_krw is not None or bool(exclusions)
+                             or any(v is not None for v in filters.values()))
 
     params = {
         "query": search_terms,
+        "generic_query": structured and query.strip() == "마우스",
+        "excluded_names": exclusions,
+        "excluded_ids": excluded_ids or [],
         "token_patterns": [f"%{token}%" for token in keyword_tokens] or [f"%{query}%"],
         "embedding": vector_literal,
         "budget_krw": budget_krw,
         "connection_type": filters["connection_type"],
-        "is_gaming": filters["is_gaming"],
+        "is_gaming": filters["is_gaming"] if structured or filters["is_gaming"] else None,
         "max_weight_g": filters["max_weight_g"],
         "right_hand_only": filters["right_hand_only"],
         "left_hand_ok": filters["left_hand_ok"],
@@ -357,11 +381,11 @@ def search_danawa_products(
         "size_pref": filters["size_pref"],
         "size_large_q": SIZE_LARGE_QUANTILE,
         "size_small_q": SIZE_SMALL_QUANTILE,
-        "candidate_limit": max(limit * 8, 40),
+        "candidate_limit": limit if ranking else max(limit * 8, 40),
     }
 
     product_statement = text(
-        """
+        f"""
         select
             null as chunk_id,
             'product' as chunk_type,
@@ -370,6 +394,7 @@ def search_danawa_products(
             brand,
             price,
             avg_rating,
+            total_reviews,
             total_reviews as total_count,
             null::integer as positive_count,
             null::integer as negative_count,
@@ -383,6 +408,7 @@ def search_danawa_products(
             max_polling_rate,
             weight_g,
             length_mm,
+            width_mm,
             height_mm,
             is_gaming,
             case
@@ -422,7 +448,7 @@ def search_danawa_products(
             ) as score
         from danawa_products
         where (
-              search_vector @@ plainto_tsquery('simple', :query)
+              cast(:generic_query as boolean) or search_vector @@ plainto_tsquery('simple', :query)
               or exists (
                   select 1
                   from unnest(cast(:token_patterns as text[])) as token(pattern)
@@ -437,16 +463,19 @@ def search_danawa_products(
                      or coalesce(housing_design, '') ilike token.pattern
               )
         )
-          and (cast(:budget_krw as integer) is null or price is null or price <= :budget_krw)
+          and not (product_id = any(cast(:excluded_ids as text[])))
+          and not exists (select 1 from unnest(cast(:excluded_names as text[])) as e(name)
+                          where strpos(lower(concat_ws(' ', brand, product_name)), lower(e.name)) > 0)
+          and (cast(:budget_krw as integer) is null or price <= :budget_krw)
           and (
               cast(:connection_type as text) is null
               or connectivity ilike '%' || :connection_type || '%'
               or (:connection_type = '무선' and connectivity ilike '%블루투스%')
           )
-          and (:is_gaming = false or is_gaming = true)
+          and (cast(:is_gaming as boolean) is null or is_gaming = :is_gaming)
           and (cast(:max_weight_g as numeric) is null or weight_g <= :max_weight_g)
-          and (cast(:right_hand_only as boolean) is null or hand_orientation is null or hand_orientation like '%오른손%' or hand_orientation like '%양손%')
-          and (cast(:left_hand_ok as boolean) is null or hand_orientation is null or hand_orientation like '%왼손%' or hand_orientation like '%양손%')
+          and (cast(:right_hand_only as boolean) is null or hand_orientation like '%오른손%' or hand_orientation like '%양손%')
+          and (cast(:left_hand_ok as boolean) is null or hand_orientation like '%왼손%' or hand_orientation like '%양손%')
           and (cast(:min_dpi as integer) is null or max_dpi >= :min_dpi)
           and (cast(:min_polling_rate_hz as integer) is null or max_polling_rate >= :min_polling_rate_hz)
           and (cast(:min_battery_hours as integer) is null or battery_max_hours >= :min_battery_hours)
@@ -469,7 +498,8 @@ def search_danawa_products(
                or (height_mm is not null and height_mm <= (
                    select percentile_cont(:size_small_q) within group (order by height_mm)
                    from danawa_products where height_mm is not null)))
-        order by score desc, price asc nulls last
+        {rank_filter}
+        order by {rank_order}
         limit :candidate_limit
         """
     )
@@ -525,7 +555,7 @@ def search_danawa_products(
               or connection_type = :connection_type
               or (:connection_type in ('유선', '무선') and connection_type = '유선+무선')
           )
-          and (:is_gaming = false or is_gaming = true)
+          and (cast(:is_gaming as boolean) is null or is_gaming = :is_gaming)
           and (cast(:max_weight_g as numeric) is null or weight_g is null or weight_g <= :max_weight_g)
           and (cast(:right_hand_only as boolean) is null or is_right_hand_only = :right_hand_only)
           and (cast(:min_dpi as integer) is null or dpi_max is null or dpi_max >= :min_dpi)
@@ -573,7 +603,7 @@ def search_danawa_products(
                   or connection_type = :connection_type
                   or (:connection_type in ('유선', '무선') and connection_type = '유선+무선')
               )
-              and (:is_gaming = false or is_gaming = true)
+              and (cast(:is_gaming as boolean) is null or is_gaming = :is_gaming)
               and (cast(:max_weight_g as numeric) is null or weight_g is null or weight_g <= :max_weight_g)
               and (cast(:right_hand_only as boolean) is null or is_right_hand_only = :right_hand_only)
               and (cast(:min_dpi as integer) is null or dpi_max is null or dpi_max >= :min_dpi)
@@ -588,15 +618,15 @@ def search_danawa_products(
             rows = []
             if _has_product_table():
                 rows = [dict(row._mapping) for row in connection.execute(product_statement, params)]
-            if vector_statement is not None and len(rows) < limit:
+            if not strict and vector_statement is not None and len(rows) < limit:
                 rows.extend(dict(row._mapping) for row in connection.execute(vector_statement, params))
-            if not rows:
+            if not ranking and not strict and not rows:
                 rows = [dict(row._mapping) for row in connection.execute(keyword_statement, params)]
     except SQLAlchemyError as exc:
         print(f"Danawa RAG query unavailable: {exc}")
         return []
 
-    return _rows_to_products(rows, limit)
+    return _rows_to_products(rows, limit, tuple(ranking))
 
 
 # ── PATCH 추가 8: 비교 에이전트용 — product_id로 실제 스펙 직접 조회 ────────

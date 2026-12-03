@@ -1,8 +1,8 @@
 """DB 없이 LLM/도구 호출만 검증하는 스크립트.
 
 목적:
-  - Gemini가 실제로 도구를 자율 호출하는지 (ReAct 루프)
-  - map_language_to_specs가 "팔목 아파서" 같은 효과 표현을 스펙으로 변환하는지
+  - 모델이 실제로 도구를 자율 호출하는지 (ReAct 루프)
+  - 필수 조건과 선호를 구분하는지
   - ask_clarifying_question이 모호한 질의에 되묻는지
 
 특징:
@@ -72,54 +72,19 @@ _FAKE_PRODUCTS = [
 
 
 def _patch_search_tool():
-    """agent.TOOLS 안의 search_products를 가짜로 교체하고 호출 로그를 남긴다."""
-    from langchain_core.tools import tool
-
-    @tool
-    def search_products(query: str, budget_krw: int | None = None,
-                        spec_filters: dict | None = None) -> list[dict]:
-        """다나와 DB에서 조건에 맞는 PC 마우스를 검색해 상위 후보를 반환한다.
-
-        사용자가 충분한 정보를 줬을 때 호출하라. 정보가 부족하면 먼저
-        ask_clarifying_question을 사용하라. 자연어 조건이 있으면 먼저
-        map_language_to_specs로 변환한 결과를 spec_filters에 넣어라.
-        """
-        print("\n  [TOOL CALL] search_products")
-        print(f"     query       = {query!r}")
-        print(f"     budget_krw  = {budget_krw}")
-        print(f"     spec_filters= {spec_filters}")
+    """실제 도구 스키마와 검증을 통과시키고 DB 검색만 스텁 처리한다."""
+    def fake_search(**kwargs):
+        print("DB에 전달한 조건:", kwargs)
         return _FAKE_PRODUCTS
 
-    # 원래 map_language_to_specs / ask_clarifying_question 도 로그를 남기게 감싼다
-    orig_map = agent._TOOLS_BY_NAME["map_language_to_specs"]
-    orig_ask = agent._TOOLS_BY_NAME["ask_clarifying_question"]
+    original = agent._find_candidates
 
-    @tool
-    def map_language_to_specs(user_phrase: str) -> dict:
-        """사용자의 일상 자연어 표현을 정량적인 마우스 검색 스펙으로 변환한다.
+    def trace(request, limit, excluded_ids=None):
+        print("구조화한 요청:", request.model_dump(exclude_none=True))
+        return original(request, limit, excluded_ids)
 
-        "손목이 아파서", "조용한 거", "오래 써도 편한" 같은 모호하거나 비정형적인
-        표현이 질의에 있을 때 먼저 호출하라.
-        """
-        result = orig_map.invoke({"user_phrase": user_phrase})
-        print(f"\n  [TOOL CALL] map_language_to_specs(user_phrase={user_phrase!r})")
-        print(f"     → 변환 결과: {result}")
-        return result
-
-    @tool
-    def ask_clarifying_question(missing_aspect: str) -> str:
-        """요구가 너무 모호해 검색이 어려울 때 사용자에게 되물을 질문을 생성한다."""
-        result = orig_ask.invoke({"missing_aspect": missing_aspect})
-        print(f"\n  [TOOL CALL] ask_clarifying_question(missing_aspect={missing_aspect!r})")
-        print(f"     → 생성된 질문: {result}")
-        return result
-
-    new_tools = [map_language_to_specs, search_products, ask_clarifying_question,
-                 agent._TOOLS_BY_NAME["compare_products"]]
-    agent.TOOLS = new_tools
-    agent._TOOLS_BY_NAME = {t.name: t for t in new_tools}
-    # 그래프 캐시 초기화 (새 도구 반영)
-    agent._graph = None
+    agent.search_danawa_products = fake_search
+    agent._find_candidates = trace
 
 
 def main():
